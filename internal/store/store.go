@@ -193,6 +193,18 @@ CREATE TABLE IF NOT EXISTS commands (
     updated_at_utc TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS start_receipts (
+    command_id TEXT PRIMARY KEY REFERENCES commands(command_id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL,
+    collection_id TEXT NOT NULL,
+    binding_id TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    context_id TEXT NOT NULL,
+    accepted_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_start_receipts_session ON start_receipts(session_id);
+
 CREATE TABLE IF NOT EXISTS outbox (
     session_id TEXT NOT NULL,
     agent_instance_id TEXT NOT NULL,
@@ -283,7 +295,7 @@ ON CONFLICT(agent_instance_id) DO UPDATE SET
     next_sequence = MAX(agent_sequences.next_sequence, excluded.next_sequence)`); err != nil {
 		return fmt.Errorf("backfill agent sequence cursor: %w", err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE schema_info SET version = 6 WHERE version < 6`); err != nil {
+	if _, err := s.db.ExecContext(ctx, `UPDATE schema_info SET version = 7 WHERE version < 7`); err != nil {
 		return fmt.Errorf("update sqlite schema version: %w", err)
 	}
 	return nil

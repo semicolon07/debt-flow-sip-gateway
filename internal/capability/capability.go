@@ -53,6 +53,7 @@ type SessionClaims struct {
 }
 
 type CallClaims struct {
+	DialCommandID       string `json:"dialCommandId,omitempty"`
 	Version             int    `json:"v"`
 	Type                string `json:"type"`
 	Issuer              string `json:"iss"`
@@ -72,6 +73,7 @@ type CallClaims struct {
 }
 
 type CallBinding struct {
+	CommandID           string
 	SessionID           string
 	UserSessionID       string
 	CollectionID        string
@@ -176,6 +178,9 @@ func (c *Codec) VerifyCall(token string, expected CallBinding) (CallClaims, erro
 	var claims CallClaims
 	if err := c.open(token, &claims); err != nil {
 		return CallClaims{}, err
+	}
+	if claims.DialCommandID != "" && (claims.DialCommandID != expected.CommandID || c.now().Unix() >= claims.ExpiresAt) {
+		return CallClaims{}, errors.New("invalid dial command binding")
 	}
 	if claims.Type != CallType || blank(claims.CapabilityID, claims.SessionID, claims.UserSessionID, claims.CollectionID,
 		claims.CollectionBindingID, claims.CallID, claims.CallContextID, claims.Destination) ||

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -296,7 +297,7 @@ func (c *Coordinator) Redeem(ctx context.Context, auth protocol.Authenticate) (C
 	return claims, nil
 }
 
-func (c *Coordinator) Connect(_ context.Context, claims Claims) ([]protocol.Envelope, <-chan protocol.Envelope, error) {
+func (c *Coordinator) Connect(ctx context.Context, claims Claims) ([]protocol.Envelope, <-chan protocol.Envelope, error) {
 	session, err := c.session(claims.SessionID)
 	if err != nil {
 		return nil, nil, err
@@ -316,6 +317,10 @@ func (c *Coordinator) Connect(_ context.Context, claims Claims) ([]protocol.Enve
 		return nil, nil, commandError{"session_connection_stale"}
 	}
 	session.mu.Unlock()
+	starts, err := c.store.RecentStarts(ctx, claims.AgentInstanceID, claims.UserSessionID, claims.CollectionID, claims.CollectionBindingID)
+	if err != nil {
+		return nil, nil, err
+	}
 	credential, err := c.turn.Issue(claims.SessionID, claims.ExpiresAtUTC, c.now())
 	if err != nil {
 		return nil, nil, err
@@ -345,6 +350,9 @@ func (c *Coordinator) Connect(_ context.Context, claims Claims) ([]protocol.Enve
 	nextLive := make(chan protocol.Envelope, liveEventQueueCapacity)
 	session.live = nextLive
 	snapshot := c.snapshotLocked(session)
+	if len(starts) > 0 {
+		snapshot["startReceipts"] = starts
+	}
 	session.mu.Unlock()
 	if previousLive != nil {
 		close(previousLive)
@@ -468,9 +476,28 @@ func (c *Coordinator) Handle(ctx context.Context, claims Claims, envelope protoc
 	}
 	switch envelope.Type {
 	case "state.get":
+		// Ordinary health probes do not need the signed start journal.
+		var probe struct {
+			IncludeStartReceipts bool `json:"includeStartReceipts"`
+		}
+		var starts []store.SignedStart
+		if json.Unmarshal(envelope.Payload, &probe) == nil && probe.IncludeStartReceipts {
+			var err error
+			starts, err = c.store.RecentStarts(ctx, claims.AgentInstanceID, claims.UserSessionID, claims.CollectionID, claims.CollectionBindingID)
+			if err != nil {
+				return nil, commandError{"command_journal_failed"}
+			}
+		}
 		session.mu.Lock()
+		if !sameConnectionClaims(session.claims, claims) || !c.now().Before(session.leaseExpires) {
+			session.mu.Unlock()
+			return nil, commandError{"session_connection_stale"}
+		}
 		snapshot := c.snapshotLocked(session)
 		session.mu.Unlock()
+		if len(starts) > 0 {
+			snapshot["startReceipts"] = starts
+		}
 		event, _ := protocol.NewEvent("gateway.snapshot", snapshot, c.now())
 		return []protocol.Envelope{event}, nil
 	case "session.renew":
@@ -1017,6 +1044,19 @@ func (c *Coordinator) startCall(ctx context.Context, session *runtimeSession, en
 		return nil, commandError{"command_duplicate_conflict"}
 	}
 	if begin.Duplicate {
+		if begin.Record.Status == store.CommandCompleted {
+			receipt, err := c.store.StartReceipt(ctx, command.CommandID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, commandError{"command_journal_failed"}
+			}
+			// Old journals have no receipt. Never manufacture one from replay time.
+			if err == nil && (receipt.SessionID != session.claims.SessionID ||
+				receipt.CollectionID != session.claims.CollectionID ||
+				receipt.BindingID != session.claims.CollectionBindingID ||
+				receipt.CallID != command.CallID || receipt.ContextID != command.CallContextID) {
+				return nil, commandError{"command_duplicate_conflict"}
+			}
+		}
 		return c.duplicateResult(command.CommandID, begin.Record), nil
 	}
 	capacity, err := c.store.CanStartCall(ctx, session.claims.SessionID)
@@ -1057,12 +1097,14 @@ func (c *Coordinator) startCall(ctx context.Context, session *runtimeSession, en
 		_ = c.store.FinishCommand(ctx, command.CommandID, store.CommandFailed, nil, "call_state_conflict", c.now())
 		return nil, commandError{"call_state_conflict"}
 	}
-	authorization, err := c.capability.VerifyCall(command.GatewayCapability, capability.CallBinding{
+	callBinding := capability.CallBinding{
+		CommandID: command.CommandID,
 		SessionID: session.claims.SessionID, UserSessionID: session.claims.UserSessionID,
 		CollectionID:        session.claims.CollectionID,
 		CollectionBindingID: session.claims.CollectionBindingID, CallID: command.CallID,
 		CallContextID: command.CallContextID,
-	})
+	}
+	authorization, err := c.capability.VerifyCall(command.GatewayCapability, callBinding)
 	if err != nil || authorization.Destination == "" {
 		c.observeCapability("call", "rejected")
 		machine.AuthorizationFailed(c.now())
@@ -1138,7 +1180,38 @@ func (c *Coordinator) startCall(ctx context.Context, session *runtimeSession, en
 		_ = c.store.FinishCommand(ctx, command.CommandID, store.CommandFailed, nil, errorCode, c.now())
 		return nil, commandError{errorCode}
 	}
-	return c.finishCommand(ctx, command.CommandID, "call.start")
+	accepted := c.now().UTC()
+	receipt := store.StartReceipt{
+		CommandID: command.CommandID, SessionID: session.claims.SessionID,
+		CollectionID: session.claims.CollectionID, BindingID: session.claims.CollectionBindingID,
+		CallID: command.CallID, ContextID: command.CallContextID, AcceptedAtUTC: accepted,
+	}
+	// The adapter has started the call. Cancellation of the browser request must
+	// not turn that into a lost receipt or a retry of the SIP command.
+	journal, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+	defer cancel()
+	var proof string
+	if authorization.DialCommandID != "" {
+		signer, ok := c.capability.(interface {
+			StartProof(string, capability.CallBinding, time.Time) (string, error)
+		})
+		if !ok {
+			return nil, commandError{"command_journal_failed"}
+		}
+		proof, err = signer.StartProof(command.GatewayCapability, callBinding, accepted)
+		if err != nil {
+			return nil, commandError{"command_journal_failed"}
+		}
+	}
+	result, err := c.store.FinishStart(journal, receipt, proof)
+	if err != nil {
+		return nil, commandError{"command_journal_failed"}
+	}
+	event, err := protocol.NewEvent("command_result", json.RawMessage(result), accepted)
+	if err != nil {
+		return nil, err
+	}
+	return []protocol.Envelope{event}, nil
 }
 
 func (c *Coordinator) hangup(ctx context.Context, session *runtimeSession, envelope protocol.Envelope) ([]protocol.Envelope, error) {
@@ -1348,6 +1421,9 @@ func (c *Coordinator) finishCommand(ctx context.Context, commandID, commandType 
 func (c *Coordinator) duplicateResult(commandID string, record store.CommandRecord) []protocol.Envelope {
 	payload := map[string]any{
 		"commandId": commandID, "status": string(record.Status), "duplicate": true,
+	}
+	if record.Status == store.CommandFailed {
+		payload["outcomeKnown"] = record.ErrorCode != "" && record.ErrorCode != "gateway_restarted" && record.ErrorCode != "command_journal_failed"
 	}
 	if len(record.Result) > 0 {
 		payload["recordedResult"] = json.RawMessage(record.Result)

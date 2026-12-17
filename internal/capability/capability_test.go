@@ -235,6 +235,37 @@ func TestCallCapabilityRequiresExactBinding(t *testing.T) {
 		CollectionBindingID: "phonebind-1", CallID: "call-1", CallContextID: "context-1"}); err == nil {
 		t.Fatal("wrong user session binding was accepted")
 	}
+	claims.DialCommandID = "dial-1"
+	token, err = codec.Seal("key-1", claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := CallBinding{SessionID: claims.SessionID, UserSessionID: claims.UserSessionID, CollectionID: claims.CollectionID,
+		CollectionBindingID: claims.CollectionBindingID, CallID: claims.CallID, CallContextID: claims.CallContextID}
+	if _, err = codec.VerifyCall(token, binding); err == nil {
+		t.Fatal("missing dial command accepted")
+	}
+	binding.CommandID = "dial-2"
+	if _, err = codec.VerifyCall(token, binding); err == nil {
+		t.Fatal("different dial command accepted")
+	}
+	binding.CommandID = "dial-1"
+	proof, err := codec.StartProof(token, binding, now)
+	if err != nil || proof != "a2V5LTE.uXfldXOiPed0alAwLPQ2_mdSYwS0iSq4XCbEdwfCeeQ" {
+		t.Fatalf("receipt vector mismatch %s %v", proof, err)
+	}
+	wrong := binding
+	wrong.CallID = "other"
+	if _, err = codec.StartProof(token, wrong, now); err == nil {
+		t.Fatal("proof for wrong call")
+	}
+	if _, err = codec.VerifyCall(token, binding); err != nil {
+		t.Fatal(err)
+	}
+	codec.now = func() time.Time { return time.Unix(claims.ExpiresAt, 0) }
+	if _, err = codec.VerifyCall(token, binding); err == nil {
+		t.Fatal("expired dial command accepted")
+	}
 }
 
 func TestExpiredCapabilityIsRejected(t *testing.T) {

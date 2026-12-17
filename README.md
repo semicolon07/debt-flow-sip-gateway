@@ -95,3 +95,9 @@ PeerConnection/RTP buffers และ unacknowledged outbox ใช้ memory ห�
 
 Gateway จะตอบ readiness เป็น `503` เมื่อ `sip.spikeApproved: false` เพื่อป้องกันการเปิดใช้ก่อนผ่าน
 interoperability gate และไม่มีการสลับกลับไป Desktop Agent อัตโนมัติ
+
+## Progressive Dialer start receipts
+
+SQLite schema v7 persists a start receipt together with the completed command after StartCall succeeds. Acceptance records submission, not a connected call. A capability with dialCommandId requires the matching command and an unexpired authorization. Auto Dial returns acceptedAtUtc (UTC RFC3339Nano) and startProof. A duplicate returns the original result in recordedResult. Forward the exact timestamp string to the Portal API.
+
+A journal failure after submission leaves the call outcome uncertain. A duplicate failed command reports outcomeKnown as false after a Gateway restart. Clients must preserve call state and avoid submitting another start while the outcome is uncertain. On connect, gateway.snapshot may include startReceipts with the eight most recently inserted signed starts retained for the same agent instance, Portal user session, collection and binding. Each entry contains only commandId, acceptedAtUtc and startProof. A new Gateway session can recover evidence under that scope. This bounded replay is independent of event acknowledgements and does not cover a changed login or a different journal.

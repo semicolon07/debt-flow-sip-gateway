@@ -2507,8 +2507,23 @@ func TestCoordinatorUsesCanonicalAuthorizedDestinationAndDeduplicates(t *testing
 		t.Fatalf("unexpected SIP start destination=%q starts=%d", sipRuntime.destination, sipRuntime.starts)
 	}
 	sipRuntime.mu.Unlock()
-	if _, err := coordinator.Handle(context.Background(), claims, envelope); err != nil {
-		t.Fatal(err)
+	receipt, err := database.StartReceipt(context.Background(), commandID)
+	if err != nil || receipt.SessionID != claims.SessionID || receipt.ContextID != "context-1" || receipt.AcceptedAtUTC.IsZero() {
+		t.Fatalf("missing start receipt: %v", err)
+	}
+	var response map[string]string
+	if err = json.Unmarshal(result[0].Payload, &response); err != nil || response["acceptedAtUtc"] != receipt.AcceptedAtUTC.Format(time.RFC3339Nano) || len(response) != 4 {
+		t.Fatal("invalid start acknowledgment")
+	}
+	duplicate, err := coordinator.Handle(context.Background(), claims, envelope)
+	if err != nil || len(duplicate) != 1 {
+		t.Fatalf("replay failed: %v", err)
+	}
+	var replay struct {
+		RecordedResult map[string]string `json:"recordedResult"`
+	}
+	if err = json.Unmarshal(duplicate[0].Payload, &replay); err != nil || replay.RecordedResult["acceptedAtUtc"] != response["acceptedAtUtc"] {
+		t.Fatal("replay changed acceptance time")
 	}
 	sipRuntime.mu.Lock()
 	defer sipRuntime.mu.Unlock()
@@ -2748,5 +2763,58 @@ func TestCoordinatorReconcilesStaleRegisteredStateWhenRuntimeRejectsCall(t *test
 	session.mu.Unlock()
 	if registration != string(sip.EventRegistrationFailed) {
 		t.Fatalf("registration=%q, want %q", registration, sip.EventRegistrationFailed)
+	}
+}
+
+func TestConnectRecoversOnlySignedEvidenceWithoutStartingSIP(t *testing.T) {
+	ctx := context.Background()
+	runtime := newFakeSIP()
+	coordinator, _, _, db := newTestCoordinatorWithStore(t, &fakeCapabilityVerifier{destination: "sip:canonical@pbx.internal"}, runtime)
+	claims, err := coordinator.Redeem(ctx, protocol.Authenticate{CollectionID: "collection-1", SessionCapability: "capability", PortalVersion: "1", SupportedProtocolVersions: []int{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC()
+	if err := db.BindSession(ctx, "old", claims.AgentInstanceID, claims.UserSessionID, claims.CollectionID, claims.CollectionBindingID, at); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		id := uuid.NewString()
+		if _, err := db.BeginCommand(ctx, id, []byte(id), at); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.FinishStart(ctx, store.StartReceipt{CommandID: id, SessionID: "old", CollectionID: claims.CollectionID, BindingID: claims.CollectionBindingID, CallID: "private", ContextID: "private", AcceptedAtUTC: at}, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	initial, _, err := coordinator.Connect(ctx, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapshot struct {
+		Starts []map[string]string `json:"startReceipts"`
+	}
+	if err := json.Unmarshal(initial[len(initial)-1].Payload, &snapshot); err != nil || len(snapshot.Starts) != 8 {
+		t.Fatalf("invalid replay: %v %v", snapshot, err)
+	}
+	for _, tc := range []struct {
+		payload string
+		count   int
+	}{{"{}", 0}, {`{"includeStartReceipts":true}`, 8}} {
+		events, err := coordinator.Handle(ctx, claims, protocol.Envelope{Type: "state.get", Payload: json.RawMessage(tc.payload)})
+		snapshot.Starts = nil
+		if err != nil || len(events) != 1 || json.Unmarshal(events[0].Payload, &snapshot) != nil || len(snapshot.Starts) != tc.count {
+			t.Fatalf("state.get count=%d err=%v", len(snapshot.Starts), err)
+		}
+	}
+	for _, r := range snapshot.Starts {
+		if len(r) != 3 || r["startProof"] == "" || r["startProof"] != r["commandId"] || r["acceptedAtUtc"] != at.Format(time.RFC3339Nano) {
+			t.Fatal("unexpected receipt fields")
+		}
+	}
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	if runtime.starts != 0 {
+		t.Fatal("recovery triggered SIP")
 	}
 }

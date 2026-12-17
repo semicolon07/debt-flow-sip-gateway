@@ -406,8 +406,8 @@ VALUES('session-1', 7, 'legacy-event', 'call.state_changed', X'7B7D', '2026-10-1
 	if err := store.db.QueryRowContext(ctx, `SELECT version FROM schema_info LIMIT 1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version=%d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version=%d, want 7", version)
 	}
 	var optimizedIndexes int
 	if err := store.db.QueryRowContext(ctx, `
@@ -464,8 +464,8 @@ VALUES('call-legacy', 'session-legacy', X'7B7D', 0, '2026-10-17T00:00:00Z');`)
 	if err := store.db.QueryRowContext(ctx, `SELECT version FROM schema_info LIMIT 1`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 6 {
-		t.Fatalf("schema version=%d, want 6", version)
+	if version != 7 {
+		t.Fatalf("schema version=%d, want 7", version)
 	}
 }
 
@@ -734,5 +734,93 @@ func TestIntegrityStatsAndMaintenance(t *testing.T) {
 	result, err := store.Maintain(ctx, now, now.Add(2*time.Minute))
 	if err != nil || result.PurgedRows < 2 {
 		t.Fatalf("unexpected maintenance result: %+v err=%v", result, err)
+	}
+}
+
+func TestStartReceiptSurvivesRestartAndReplayAcrossBangkokMidnight(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	limits := Limits{PerSession: 10, Global: 100, MaxBytes: 1 << 20}
+	db, err := Open(ctx, path, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 15, 16, 59, 59, 123, time.UTC)
+	if err := db.BindSession(ctx, "session", "agent", "user", "collection", "binding", at); err != nil {
+		t.Fatal(err)
+	}
+	receipt := StartReceipt{"cmd", "session", "collection", "binding", "call", "context", at}
+	if _, err = db.BeginCommand(ctx, "cmd", []byte("request"), at); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := db.FinishStart(ctx, receipt, "proof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(ctx, path, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, scope := range [][4]string{{"other", "user", "collection", "binding"}, {"agent", "other", "collection", "binding"}, {"agent", "user", "other", "binding"}, {"agent", "user", "collection", "other"}} {
+		if got, err := db.RecentStarts(ctx, scope[0], scope[1], scope[2], scope[3]); err != nil || len(got) != 0 {
+			t.Fatalf("unexpected replay %v %v", got, err)
+		}
+	}
+	manual := receipt
+	manual.CommandID = "manual"
+	if _, err := db.BeginCommand(ctx, "manual", []byte("manual"), at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishStart(ctx, manual, ""); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.RecentStarts(ctx, "agent", "user", "collection", "binding")
+	if err != nil || len(got) != 1 || got[0] != (SignedStart{"cmd", utc(at), "proof"}) {
+		t.Fatalf("invalid signed replay %v %v", got, err)
+	}
+	later := at.Add(time.Minute)
+	receipt.AcceptedAtUTC = later
+	if _, err = db.FinishStart(ctx, receipt, "proof"); err == nil {
+		t.Fatal("terminal command changed")
+	}
+	stored, err := db.StartReceipt(ctx, "cmd")
+	if err != nil || !stored.AcceptedAtUTC.Equal(at) || stored.ContextID != "context" {
+		t.Fatalf("stored receipt: %+v %v", stored, err)
+	}
+	replay, err := db.BeginCommand(ctx, "cmd", []byte("request"), later)
+	if err != nil || !replay.Duplicate || string(replay.Record.Result) != string(raw) {
+		t.Fatalf("unexpected replay %v", err)
+	}
+	if _, err = db.Maintain(ctx, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.StartReceipt(ctx, "cmd"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("orphan receipt")
+	}
+}
+
+func TestReceiptWriteFailureDoesNotAcknowledgeOrReexecute(t *testing.T) {
+	ctx := context.Background()
+	db := openTestStore(t, 10, 100)
+	now := time.Now().UTC()
+	if _, err := db.BeginCommand(ctx, "cmd", []byte("request"), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.ExecContext(ctx, `CREATE TRIGGER fail_receipt BEFORE INSERT ON start_receipts BEGIN SELECT RAISE(ABORT,'disk failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishStart(ctx, StartReceipt{"cmd", "session", "collection", "binding", "call", "context", now}, "proof"); err == nil {
+		t.Fatal("missing journal failure")
+	}
+	replay, err := db.BeginCommand(ctx, "cmd", []byte("request"), now)
+	if err != nil || !replay.Duplicate || replay.Record.Status != CommandReceived || len(replay.Record.Result) > 0 {
+		t.Fatalf("unexpected replay %+v %v", replay, err)
+	}
+	if _, err = db.StartReceipt(ctx, "cmd"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("receipt persisted on failure")
 	}
 }
